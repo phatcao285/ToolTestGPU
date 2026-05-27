@@ -6,6 +6,31 @@ Hỗ trợ **NVIDIA CUDA**, **AMD ROCm**, và **Intel Arc/UHD** — chạy đư�
 
 ---
 
+## 🚀 Quick Start (Ubuntu Server CLI)
+
+**Cách 1 — Dùng git:**
+```bash
+git clone https://github.com/phatcao285/ToolTestGPU.git
+cd ToolTestGPU
+sudo bash gpu-test.sh
+```
+
+**Cách 2 — Không cần git, tải trực tiếp bằng `wget`:**
+```bash
+wget https://raw.githubusercontent.com/phatcao285/ToolTestGPU/main/gpu-test.sh
+sudo bash gpu-test.sh
+```
+
+**Cách 3 — Dùng `curl`:**
+```bash
+curl -O https://raw.githubusercontent.com/phatcao285/ToolTestGPU/main/gpu-test.sh
+sudo bash gpu-test.sh
+```
+
+> Chỉ cần 1 file `gpu-test.sh`, không cần cài thêm gì — tool sẽ tự kiểm tra và đề xuất cài dependencies.
+
+---
+
 ## ✨ Tính năng
 
 | # | Feature | Mô tả |
