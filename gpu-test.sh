@@ -1382,6 +1382,276 @@ menu_monitor() {
 }
 
 # ============================================================================
+# GPU BURN AUTO-INSTALLER & VRAM STRESS HELPERS
+# ============================================================================
+
+readonly GPU_BURN_DIR="/tmp/.gpu-burn-build"
+readonly GPU_BURN_BIN="/tmp/.gpu-burn-build/gpu_burn"
+
+# Auto-download and compile gpu_burn from source
+# gpu_burn fills ALL available VRAM with matrices and runs continuous
+# CUDA SGEMM operations — the gold standard for GPU stress testing
+build_gpu_burn() {
+    if [ -x "$GPU_BURN_BIN" ]; then
+        color_print "$GREEN" "  ✓ gpu_burn already built at $GPU_BURN_BIN"
+        return 0
+    fi
+
+    # Check prerequisites
+    if ! command -v nvcc &>/dev/null; then
+        # Check common CUDA paths
+        local nvcc_path=""
+        for p in /usr/local/cuda/bin/nvcc /usr/local/cuda-*/bin/nvcc; do
+            if [ -x "$p" ]; then
+                nvcc_path="$p"
+                export PATH="$(dirname "$p"):$PATH"
+                break
+            fi
+        done
+        if [ -z "$nvcc_path" ]; then
+            color_print "$YELLOW" "  ⚠ nvcc (CUDA compiler) not found. Cannot build gpu_burn."
+            color_print "$DIM" "  Install: sudo apt install nvidia-cuda-toolkit"
+            return 1
+        fi
+    fi
+
+    if ! command -v git &>/dev/null && ! command -v curl &>/dev/null; then
+        color_print "$RED" "  ✗ Need git or curl to download gpu_burn source."
+        return 1
+    fi
+
+    color_print "$CYAN" "  Building gpu_burn from source..."
+    mkdir -p "$GPU_BURN_DIR"
+
+    # Download source
+    if command -v git &>/dev/null; then
+        git clone https://github.com/wilicc/gpu-burn.git "$GPU_BURN_DIR" 2>/dev/null || {
+            # Already exists or failed, try curl
+            if [ ! -f "$GPU_BURN_DIR/gpu_burn.cu" ]; then
+                curl -sL "https://raw.githubusercontent.com/wilicc/gpu-burn/master/gpu_burn.cu" \
+                    -o "$GPU_BURN_DIR/gpu_burn.cu" 2>/dev/null
+            fi
+        }
+    else
+        curl -sL "https://raw.githubusercontent.com/wilicc/gpu-burn/master/gpu_burn.cu" \
+            -o "$GPU_BURN_DIR/gpu_burn.cu" 2>/dev/null
+    fi
+
+    # Compile
+    if [ -f "$GPU_BURN_DIR/Makefile" ]; then
+        (cd "$GPU_BURN_DIR" && make 2>/dev/null) &
+        spinner $! "Compiling gpu_burn..."
+        if [ -x "$GPU_BURN_DIR/gpu_burn" ]; then
+            color_print "$GREEN" "  ✓ gpu_burn compiled successfully!"
+            return 0
+        fi
+    fi
+
+    # Fallback: direct nvcc compile
+    if [ -f "$GPU_BURN_DIR/gpu_burn.cu" ]; then
+        (nvcc -O3 -o "$GPU_BURN_BIN" "$GPU_BURN_DIR/gpu_burn.cu" -lcublas -lcurand 2>/dev/null) &
+        spinner $! "Compiling gpu_burn (direct)..."
+        if [ -x "$GPU_BURN_BIN" ]; then
+            color_print "$GREEN" "  ✓ gpu_burn compiled successfully!"
+            return 0
+        fi
+    fi
+
+    color_print "$RED" "  ✗ Failed to build gpu_burn."
+    return 1
+}
+
+# Fill VRAM using Python + PyTorch (one-liner, no script file needed)
+# This allocates tensors until VRAM is ~95% full, then does matrix multiply
+launch_vram_fill_python() {
+    local gpu_idx="$1"
+    local duration="$2"
+
+    # Check if python3 + torch are available
+    if ! python3 -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
+        return 1
+    fi
+
+    python3 -c "
+import torch, time, signal, sys
+signal.signal(signal.SIGTERM, lambda *a: sys.exit(0))
+dev = torch.device('cuda:${gpu_idx}')
+torch.cuda.set_device(dev)
+# Fill ~90% of VRAM with tensors
+total = torch.cuda.get_device_properties(dev).total_mem
+alloc_target = int(total * 0.90)
+block_size = 256 * 1024 * 1024  # 256 MiB blocks
+tensors = []
+allocated = 0
+while allocated < alloc_target:
+    try:
+        sz = min(block_size, alloc_target - allocated)
+        t = torch.empty(sz // 4, dtype=torch.float32, device=dev)
+        tensors.append(t)
+        allocated += sz
+    except:
+        break
+print(f'Allocated {allocated/1024**3:.1f} GB VRAM', flush=True)
+# Continuous matrix multiply to keep GPU at 100%
+a = torch.randn(4096, 4096, device=dev, dtype=torch.float32)
+b = torch.randn(4096, 4096, device=dev, dtype=torch.float32)
+end = time.time() + ${duration}
+while time.time() < end:
+    torch.mm(a, b)
+    torch.cuda.synchronize()
+" &>/dev/null &
+    echo $!
+    return 0
+}
+
+# Fill VRAM using a minimal inline CUDA program (compiled on-the-fly)
+# For systems with nvcc but no PyTorch
+launch_vram_fill_cuda() {
+    local gpu_idx="$1"
+    local duration="$2"
+
+    if ! command -v nvcc &>/dev/null; then
+        # Check common paths
+        for p in /usr/local/cuda/bin/nvcc /usr/local/cuda-*/bin/nvcc; do
+            if [ -x "$p" ]; then
+                export PATH="$(dirname "$p"):$PATH"
+                break
+            fi
+        done
+    fi
+
+    if ! command -v nvcc &>/dev/null; then
+        return 1
+    fi
+
+    local cuda_src="/tmp/.gpu-vram-fill.cu"
+    local cuda_bin="/tmp/.gpu-vram-fill"
+
+    # Only compile if not already built
+    if [ ! -x "$cuda_bin" ]; then
+        cat > "$cuda_src" << 'CUDA_EOF'
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+#include <cstdio>
+#include <cstdlib>
+#include <ctime>
+#include <signal.h>
+
+static volatile int running = 1;
+void sighandler(int s) { running = 0; }
+
+int main(int argc, char** argv) {
+    int dev = argc > 1 ? atoi(argv[1]) : 0;
+    int secs = argc > 2 ? atoi(argv[2]) : 300;
+
+    signal(SIGTERM, sighandler);
+    signal(SIGINT, sighandler);
+
+    cudaSetDevice(dev);
+
+    // Get total memory
+    size_t freeMem, totalMem;
+    cudaMemGetInfo(&freeMem, &totalMem);
+    size_t allocTarget = (size_t)(freeMem * 0.90);
+
+    // Allocate VRAM in blocks
+    size_t blockSize = 256ULL * 1024 * 1024;
+    size_t allocated = 0;
+    while (allocated < allocTarget && running) {
+        size_t sz = (blockSize < allocTarget - allocated) ? blockSize : (allocTarget - allocated);
+        void* ptr;
+        if (cudaMalloc(&ptr, sz) != cudaSuccess) break;
+        cudaMemset(ptr, 0x42, sz);
+        allocated += sz;
+    }
+    printf("Allocated %.1f GB VRAM on GPU %d\n", allocated / (1024.0*1024*1024), dev);
+    fflush(stdout);
+
+    // Continuous SGEMM to keep GPU busy
+    int N = 4096;
+    float *A, *B, *C;
+    cudaMalloc(&A, N*N*sizeof(float));
+    cudaMalloc(&B, N*N*sizeof(float));
+    cudaMalloc(&C, N*N*sizeof(float));
+
+    cublasHandle_t handle;
+    cublasCreate(&handle);
+    float alpha = 1.0f, beta = 0.0f;
+
+    time_t start = time(NULL);
+    while (running && (time(NULL) - start) < secs) {
+        cublasSgemm(handle, CUBLAS_OP_N, CUBLAS_OP_N,
+                    N, N, N, &alpha, A, N, B, N, &beta, C, N);
+        cudaDeviceSynchronize();
+    }
+
+    cublasDestroy(handle);
+    cudaDeviceReset();
+    return 0;
+}
+CUDA_EOF
+        (nvcc -O3 -o "$cuda_bin" "$cuda_src" -lcublas 2>/dev/null) &
+        spinner $! "Compiling VRAM stress tool..."
+
+        if [ ! -x "$cuda_bin" ]; then
+            return 1
+        fi
+    fi
+
+    "$cuda_bin" "$gpu_idx" "$duration" &>/dev/null &
+    echo $!
+    return 0
+}
+
+# Master function: try the best available VRAM stress method
+# Returns the PID of the stress process, or empty on failure
+# Priority: gpu_burn > inline CUDA > PyTorch > stress-ng (fallback, no VRAM fill)
+launch_gpu_stress() {
+    local gpu_idx="$1"
+    local duration="$2"
+    local pid=""
+
+    # Method 1: gpu_burn (best — fills VRAM + SGEMM)
+    if [ -x "$GPU_BURN_BIN" ]; then
+        color_print "$GREEN" "  ● Method: gpu_burn (fills VRAM + continuous SGEMM)"
+        CUDA_VISIBLE_DEVICES="$gpu_idx" "$GPU_BURN_BIN" "$duration" &>/dev/null &
+        pid=$!
+    elif command -v gpu_burn &>/dev/null; then
+        color_print "$GREEN" "  ● Method: gpu_burn (fills VRAM + continuous SGEMM)"
+        CUDA_VISIBLE_DEVICES="$gpu_idx" gpu_burn "$duration" &>/dev/null &
+        pid=$!
+
+    # Method 2: Inline CUDA (compile on-the-fly, fills 90% VRAM + SGEMM)
+    elif command -v nvcc &>/dev/null || ls /usr/local/cuda*/bin/nvcc &>/dev/null 2>&1; then
+        color_print "$GREEN" "  ● Method: CUDA VRAM stress (fills 90% VRAM + SGEMM)"
+        pid=$(launch_vram_fill_cuda "$gpu_idx" "$duration")
+
+    # Method 3: Python + PyTorch (fills 90% VRAM + matmul)
+    elif python3 -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
+        color_print "$GREEN" "  ● Method: PyTorch VRAM stress (fills 90% VRAM + matmul)"
+        pid=$(launch_vram_fill_python "$gpu_idx" "$duration")
+
+    # Method 4: stress-ng (does NOT fill VRAM — last resort)
+    elif command -v stress-ng &>/dev/null; then
+        color_print "$YELLOW" "  ● Method: stress-ng (⚠ does NOT fill VRAM)"
+        color_print "$DIM" "    For full VRAM stress, install: nvidia-cuda-toolkit or python3-torch"
+        stress-ng --gpu 1 --gpu-ops 0 --timeout "${duration}s" &>/dev/null &
+        pid=$!
+
+    else
+        color_print "$RED" "  ✗ No stress tool available!"
+        color_print "$DIM" "    Install one of: nvidia-cuda-toolkit, python3 + torch, stress-ng"
+        return 1
+    fi
+
+    if [ -n "$pid" ]; then
+        echo "$pid" > "$STRESS_PID_FILE"
+        return 0
+    fi
+    return 1
+}
+
+# ============================================================================
 # [4] STRESS TEST / BURN-IN TEST
 # ============================================================================
 
@@ -1395,13 +1665,9 @@ stress_nvidia() {
     color_print "$DIM" "  Duration: ${duration} seconds"
     echo ""
 
-    local stress_method="nvidia-smi"
-
-    # Check for gpu_burn first
-    if command -v gpu_burn &>/dev/null; then
-        stress_method="gpu_burn"
-    elif [ -x "/usr/local/bin/gpu_burn" ]; then
-        stress_method="gpu_burn"
+    # Try to build gpu_burn if not available yet
+    if ! command -v gpu_burn &>/dev/null && [ ! -x "$GPU_BURN_BIN" ]; then
+        build_gpu_burn 2>/dev/null || true
     fi
 
     # Record start time
@@ -1413,24 +1679,13 @@ stress_nvidia() {
     local power_samples=0
     local error_count=0
 
-    if [ "$stress_method" = "gpu_burn" ]; then
-        color_print "$GREEN" "  Using gpu_burn for stress testing..."
-        gpu_burn "$duration" &>/dev/null &
-        local burn_pid=$!
-        echo "$burn_pid" > "$STRESS_PID_FILE"
-    else
-        # Fallback: use nvidia-smi compute workload simulation
-        # We'll use a persistent query loop to keep the GPU busy
-        color_print "$YELLOW" "  Using nvidia-smi monitoring (install gpu_burn for full stress)..."
-        color_print "$DIM" "  Tip: apt install gpu-burn or build from https://github.com/wilicc/gpu-burn"
-
-        # Try to use a CUDA sample or stress-ng --gpu if available
-        if command -v stress-ng &>/dev/null; then
-            stress-ng --gpu 1 --gpu-ops 0 --timeout "${duration}s" &>/dev/null &
-            local burn_pid=$!
-            echo "$burn_pid" > "$STRESS_PID_FILE"
-        fi
+    # Launch the best available VRAM stress method
+    if ! launch_gpu_stress "$gpu_idx" "$duration"; then
+        color_print "$RED" "  ✗ Could not start stress workload."
+        color_print "$DIM" "  The monitor will run but GPU won't be fully stressed."
+        color_print "$DIM" "  Install nvidia-cuda-toolkit for full VRAM stress."
     fi
+    sleep 1  # Give the stress process time to start and allocate VRAM
 
     # Monitor loop
     while true; do
@@ -1455,11 +1710,12 @@ stress_nvidia() {
             break
         fi
 
-        # Query current stats
+        # Query current stats (including VRAM usage)
         local stats
         stats=$(nvidia-smi -i "$gpu_idx" --query-gpu=temperature.gpu,power.draw,power.limit,\
 utilization.gpu,utilization.memory,clocks.throttle_reasons.active,\
-ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total \
+ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total,\
+memory.total,memory.used \
             --format=csv,noheader,nounits 2>/dev/null)
 
         if [ -z "$stats" ]; then
@@ -1467,7 +1723,8 @@ ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total \
         fi
 
         IFS=',' read -r temp power power_limit util_gpu util_mem \
-            throttle_reason ecc_corrected ecc_uncorrected <<< "$stats"
+            throttle_reason ecc_corrected ecc_uncorrected \
+            mem_total_mib mem_used_mib <<< "$stats"
 
         temp=$(echo "$temp" | xargs)
         power=$(echo "$power" | xargs)
@@ -1477,6 +1734,8 @@ ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total \
         throttle_reason=$(echo "$throttle_reason" | xargs)
         ecc_corrected=$(echo "$ecc_corrected" | xargs)
         ecc_uncorrected=$(echo "$ecc_uncorrected" | xargs)
+        mem_total_mib=$(echo "$mem_total_mib" | xargs)
+        mem_used_mib=$(echo "$mem_used_mib" | xargs)
 
         local temp_int=$(to_int "$temp")
         local power_val=$(to_int "$power")
@@ -1491,6 +1750,17 @@ ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total \
         local ecc_total=0
         if [ "$ecc_corrected" != "[N/A]" ] && [ -n "$ecc_corrected" ]; then
             ecc_total=$(($(to_int "$ecc_corrected") + $(to_int "$ecc_uncorrected")))
+        fi
+
+        # Calculate VRAM values
+        local mem_total_int=$(to_int "$mem_total_mib")
+        local mem_used_int=$(to_int "$mem_used_mib")
+        local mem_total_gb mem_used_gb mem_pct
+        mem_total_gb=$(echo "scale=1; $mem_total_int / 1024" | bc 2>/dev/null || echo "$mem_total_int")
+        mem_used_gb=$(echo "scale=1; $mem_used_int / 1024" | bc 2>/dev/null || echo "$mem_used_int")
+        mem_pct=0
+        if [ "$mem_total_int" -gt 0 ]; then
+            mem_pct=$((mem_used_int * 100 / mem_total_int))
         fi
 
         # Draw stress test dashboard
@@ -1526,14 +1796,21 @@ ecc.errors.corrected.aggregate.total,ecc.errors.uncorrected.aggregate.total \
         fi
         box_line "${BOLD}Power Draw  :${RESET} Current: ${power} W  Avg: ${avg_power} W  Limit: ${power_limit} W" $W
 
-        # Utilization
+        # GPU Utilization
         local util_bar
         util_bar=$(progress_bar "$(to_int "$util_gpu")" 100 20)
         box_line "${BOLD}GPU Util    :${RESET} ${util_bar}" $W
 
-        local mem_bar
-        mem_bar=$(progress_bar "$(to_int "$util_mem")" 100 20)
-        box_line "${BOLD}Mem Util    :${RESET} ${mem_bar}" $W
+        # VRAM Usage (actual GB used / total)
+        local vram_bar
+        vram_bar=$(progress_bar "$mem_pct" 100 20)
+        local vram_color="$GREEN"
+        if [ "$mem_pct" -ge 90 ]; then
+            vram_color="$RED"
+        elif [ "$mem_pct" -ge 70 ]; then
+            vram_color="$YELLOW"
+        fi
+        box_line "${BOLD}VRAM Usage  :${RESET} ${vram_bar}  ${vram_color}${mem_used_gb} / ${mem_total_gb} GB (${mem_pct}%)${RESET}" $W
 
         box_line "" $W
 
@@ -1797,6 +2074,9 @@ stop_stress_test() {
     pkill -f "glmark2" 2>/dev/null
     pkill -f "rocm-bandwidth-test" 2>/dev/null
     pkill -f "clpeak" 2>/dev/null
+    pkill -f "gpu-vram-fill" 2>/dev/null
+    # Kill any python VRAM fill processes
+    pkill -f "torch.empty.*device=dev" 2>/dev/null
 }
 
 menu_stress_test() {
@@ -1818,12 +2098,30 @@ menu_stress_test() {
         return
     fi
 
+    # Show available stress methods
+    color_print "$DIM" "  Available stress methods:"
+    if command -v gpu_burn &>/dev/null || [ -x "$GPU_BURN_BIN" ]; then
+        printf "  ${GREEN}✓${RESET} gpu_burn (fills VRAM + SGEMM) ${GREEN}← best${RESET}\n"
+    elif command -v nvcc &>/dev/null || ls /usr/local/cuda*/bin/nvcc &>/dev/null 2>&1; then
+        printf "  ${GREEN}✓${RESET} CUDA inline (fills 90%% VRAM + SGEMM)\n"
+    elif python3 -c "import torch; assert torch.cuda.is_available()" 2>/dev/null; then
+        printf "  ${GREEN}✓${RESET} PyTorch (fills 90%% VRAM + matmul)\n"
+    elif command -v stress-ng &>/dev/null; then
+        printf "  ${YELLOW}△${RESET} stress-ng (⚠ does NOT fill VRAM)\n"
+    else
+        printf "  ${RED}✗${RESET} No stress tool found\n"
+    fi
+    echo ""
+
     color_print "$BOLD" "  Select test duration:"
     echo ""
     printf "  ${BOLD}[a]${RESET} Quick Stress Test      ${DIM}(5 minutes)${RESET}\n"
     printf "  ${BOLD}[b]${RESET} Standard Burn-in Test  ${DIM}(30 minutes)${RESET}\n"
     printf "  ${BOLD}[c]${RESET} Custom Duration\n"
     printf "  ${BOLD}[d]${RESET} Stop Current Test\n"
+    if $HAS_NVIDIA; then
+        printf "  ${BOLD}[e]${RESET} Build gpu_burn from source ${DIM}(requires nvcc)${RESET}\n"
+    fi
     echo ""
     printf "  ${BOLD}[x]${RESET} Back to main menu\n"
     echo ""
@@ -1847,6 +2145,11 @@ menu_stress_test() {
             ;;
         d|D)
             stop_stress_test
+            press_any_key
+            return
+            ;;
+        e|E)
+            build_gpu_burn
             press_any_key
             return
             ;;
